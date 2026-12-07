@@ -30,7 +30,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install pandas numpy scipy requests
+        run: pip install pandas numpy scipy requests yfinance
 
       - name: Fetch and parse DTCC CDS
         env:
