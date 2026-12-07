@@ -2,13 +2,18 @@ name: Daily CDS Update
 
 on:
   schedule:
-    - cron: "0 1 * * 2-6"   # 每周二至周六 UTC 01:00（北京时间上午 9:00）自动拉取前一日美股盘后数据
-  workflow_dispatch:        # 允许你在网页上随时手动点击运行
+    - cron: "0 1 * * 2-6"   # 每周二至周六 UTC 01:00（北京时间上午 9:00）自动更新
+  workflow_dispatch:        # 手动触发（支持回补一年与清空重建）
     inputs:
       lookback_days:
-        description: "回补天数（首次建议填 30 或 60）"
+        description: "回补天数（一年填 365）"
         required: false
-        default: "30"
+        default: "365"
+      force_rebuild:
+        description: "清空旧数据并重新全量拉取（修复历史数据时勾选）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -16,6 +21,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -29,6 +35,7 @@ jobs:
       - name: Fetch and parse DTCC CDS
         env:
           LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '3' }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
         run: python update_cds.py
 
       - name: Commit updated data
