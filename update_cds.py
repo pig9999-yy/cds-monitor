@@ -2,7 +2,7 @@ import io
 import os
 import time
 import zipfile
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -10,20 +10,20 @@ import pandas as pd
 import requests
 from scipy.optimize import brentq
 
-# 监控标的：(代码, 名称匹配正则, 默认固定票息, 默认利差相对票息方向: +1高于票息, -1低于票息)
+# 监控标的：(代码, 名称匹配正则, 默认固定票息, 当前参考利差bp用于校准方向)
 WATCHLIST = [
-    ("ORCL",  "ORACLE",                   0.01, +1),
-    ("CRWV",  "COREWEAVE",                0.05, +1),
-    ("AAPL",  "APPLE",                    0.01, -1),
-    ("MSFT",  "MICROSOFT",                0.01, -1),
-    ("NVDA",  "NVIDIA",                   0.01, +1),
-    ("GOOGL", "ALPHABET|GOOGLE",          0.01, -1),
-    ("AMZN",  "AMAZON",                   0.01, -1),
-    ("META",  "META PLATFORMS",           0.01, +1),
-    ("AVGO",  "BROADCOM",                 0.01, +1),
-    ("BRK.B", "BERKSHIRE",                0.01, -1),
-    ("AMD",   "ADVANCED MICRO",           0.01, +1),
-    ("SPCX",  "SPACE EXPLORATION|SPACEX", 0.01, +1),
+    ("ORCL",  "ORACLE",                   0.01, 394.0),
+    ("CRWV",  "COREWEAVE",                0.05, 1264.0),
+    ("AAPL",  "APPLE",                    0.01, 42.0),
+    ("MSFT",  "MICROSOFT",                0.01, 48.0),
+    ("NVDA",  "NVIDIA",                   0.01, 137.0),
+    ("GOOGL", "ALPHABET|GOOGLE",          0.01, 92.5),
+    ("AMZN",  "AMAZON",                   0.01, 91.5),
+    ("META",  "META PLATFORMS",           0.01, 117.0),
+    ("AVGO",  "BROADCOM",                 0.01, 180.6),
+    ("BRK.B", "BERKSHIRE",                0.01, 14.0),
+    ("AMD",   "ADVANCED MICRO",           0.01, 145.0),
+    ("SPCX",  "SPACE EXPLORATION|SPACEX", 0.01, 280.0),
 ]
 
 BASE_URL = "https://pddata.dtcc.com/ppd/api/report/cumulative/sec/SEC_CUMULATIVE_CREDITS_{dt}.zip"
@@ -90,7 +90,20 @@ def cds_dirty_upfront(spread, coupon, trade_date: date, mat_date: date, r=0.044,
     return (spread - coupon) * clean_rpv01 - coupon * accrued_unit
 
 
-def fetch_and_parse_day(target_date: date) -> list[dict]:
+def solve_spread_bp(target_uf: float, coupon: float, trade_date: date, mat_date: date) -> float | None:
+    """安全反算等效利差 (bp)，无解时返回 None"""
+    lo, hi = 1e-5, 0.90
+    f_lo = cds_dirty_upfront(lo, coupon, trade_date, mat_date) - target_uf
+    f_hi = cds_dirty_upfront(hi, coupon, trade_date, mat_date) - target_uf
+    if f_lo * f_hi > 0:
+        return None
+    try:
+        return brentq(lambda s: cds_dirty_upfront(s, coupon, trade_date, mat_date) - target_uf, lo, hi) * 10000.0
+    except Exception:
+        return None
+
+
+def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[dict]:
     url = BASE_URL.format(dt=target_date.strftime("%Y_%m_%d"))
     resp = requests.get(url, headers=HEADERS, timeout=30)
     if resp.status_code == 404:
@@ -110,7 +123,7 @@ def fetch_and_parse_day(target_date: date) -> list[dict]:
     text = (df["Underlying Asset Name"].fillna("") + " | " + df["UPI Underlier Name"].fillna("")).str.upper()
 
     results = []
-    for ticker, kw, default_cpn, default_sign in WATCHLIST:
+    for ticker, kw, default_cpn, seed_bp in WATCHLIST:
         sub = df[
             text.str.contains(kw, regex=True)
             & (df["Action type"] == "NEWT")
@@ -121,13 +134,12 @@ def fetch_and_parse_day(target_date: date) -> list[dict]:
         if sub.empty:
             continue
 
-        # 如果当天有直接报 Spread 的成交，用它自动校准方向，防止标的跨过 100bp 票息线时符号出错
-        sign = default_sign
+        # 优先用当天直接报 Spread 的中位数作为锚点，其次用相邻交易日价格
+        ref_bp = ref_map.get(ticker, seed_bp)
         direct_sps = sub["Spread-Leg 1"].dropna().astype(float)
         if not direct_sps.empty:
-            ref_sp = direct_sps.iloc[-1]
-            ref_sp = ref_sp if ref_sp < 1 else ref_sp / 10000.0
-            sign = +1 if ref_sp >= default_cpn else -1
+            norm_sps = [v * 10000.0 if v < 1 else v for v in direct_sps]
+            ref_bp = float(np.median(norm_sps))
 
         trades = []
         for _, row in sub.iterrows():
@@ -139,45 +151,75 @@ def fetch_and_parse_day(target_date: date) -> list[dict]:
             elif pd.notna(row["Other payment amount"]) and pd.notna(row["Notional amount-Leg 1"]):
                 try:
                     notional = float(str(row["Notional amount-Leg 1"]).replace(",", "").rstrip("+"))
-                    uf_pct = float(row["Other payment amount"]) / notional
+                    if notional <= 0:
+                        continue
+                    uf_pct = abs(float(row["Other payment amount"]) / notional)
                     cpn = float(row["Fixed rate-Leg 1"]) if pd.notna(row["Fixed rate-Leg 1"]) else default_cpn
                     if cpn > 0.5:
                         cpn /= 100.0
-                    target_uf = sign * abs(uf_pct)
-                    sp_imp = brentq(lambda s: cds_dirty_upfront(s, cpn, target_date, mat_date) - target_uf, 1e-5, 0.8)
-                    trades.append((str(row["Execution Timestamp"]), sp_imp * 10000.0))
+
+                    # 同时试算正/负前期费用两个解，自动选择最贴近锚点的合理解（兼容 100bp/500bp 混报与跨线场景）
+                    cands = []
+                    for sgn in (+1, -1):
+                        val = solve_spread_bp(sgn * uf_pct, cpn, target_date, mat_date)
+                        if val is not None:
+                            cands.append(val)
+                    if cands:
+                        bp = min(cands, key=lambda x: abs(x - ref_bp))
+                        trades.append((str(row["Execution Timestamp"]), bp))
                 except Exception:
                     continue
 
-        if trades:
-            trades.sort(key=lambda x: x[0])
-            vals = [x[1] for x in trades]
-            close_bp = round(vals[-1], 1)
-            pd_5y = round((1 - np.exp(-5 * (close_bp / 10000.0) / 0.6)) * 100, 1)
-            results.append({
-                "date": date_str,
-                "ticker": ticker,
-                "close_bp": close_bp,
-                "min_bp": round(min(vals), 1),
-                "max_bp": round(max(vals), 1),
-                "trades": len(vals),
-                "pd_5y_pct": pd_5y,
-            })
+        if not trades:
+            continue
+
+        trades.sort(key=lambda x: x[0])
+        vals = [x[1] for x in trades]
+
+        # 异常值过滤：剔除偏离当日中位数超过 25% 的孤立错单
+        if len(vals) >= 3:
+            med = float(np.median(vals))
+            filtered = [x for x in trades if abs(x[1] - med) / max(med, 1.0) <= 0.25]
+            if filtered:
+                trades = filtered
+        elif len(vals) == 2:
+            if abs(vals[0] - vals[1]) / max(min(vals), 1.0) > 0.25:
+                trades = [min(trades, key=lambda x: abs(x[1] - ref_bp))]
+
+        clean_vals = [x[1] for x in trades]
+        close_bp = round(clean_vals[-1], 1)
+        pd_5y = round((1 - np.exp(-5 * (close_bp / 10000.0) / 0.6)) * 100, 1)
+
+        # 更新锚点供相邻交易日使用
+        ref_map[ticker] = close_bp
+
+        results.append({
+            "date": date_str,
+            "ticker": ticker,
+            "close_bp": close_bp,
+            "min_bp": round(min(clean_vals), 1),
+            "max_bp": round(max(clean_vals), 1),
+            "trades": len(clean_vals),
+            "pd_5y_pct": pd_5y,
+        })
     return results
 
 
 def update_readme(hist: pd.DataFrame):
-    """把各标的最近一个成交日的汇总表直接写进 README.md，打开仓库就能看"""
+    """把各标的最近一个成交日的汇总表直接写进 README.md"""
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    d_min = hist["date"].min() if not hist.empty else "-"
+    d_max = hist["date"].max() if not hist.empty else "-"
     lines = [
         "# 美股单名 5Y CDS 自动监控",
-        f"\n最后更新（UTC）：`{datetime.utcnow().strftime('%Y-%m-%d %H:%M')}`\n",
-        "| 标的 | 最近成交日 | 收盘 (bp) | 较上次变动 | 成交笔数 | 5年隐含违约 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: |",
+        f"\n最后更新（UTC）：`{now_utc}` | 历史覆盖：`{d_min}` 至 `{d_max}`\n",
+        "| 标的 | 最近成交日 | 收盘 (bp) | 较上次变动 | 区间最低 – 最高 | 成交笔数 | 5年隐含违约 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for ticker, *_ in WATCHLIST:
         sub = hist[hist["ticker"] == ticker].sort_values("date")
         if sub.empty:
-            lines.append(f"| **{ticker}** | - | - | - | 0 | - |")
+            lines.append(f"| **{ticker}** | - | - | - | - | 0 | - |")
             continue
         last = sub.iloc[-1]
         if len(sub) >= 2:
@@ -185,49 +227,66 @@ def update_readme(hist: pd.DataFrame):
             diff_str = f"{diff:+.1f}bp"
         else:
             diff_str = "-"
+        rng_str = f"{sub['close_bp'].min():.1f} – {sub['close_bp'].max():.1f}"
         lines.append(
-            f"| **{ticker}** | {last['date']} | **{last['close_bp']}** | {diff_str} | {int(last['trades'])} | {last['pd_5y_pct']}% |"
+            f"| **{ticker}** | {last['date']} | **{last['close_bp']}** | {diff_str} | {rng_str} | {int(last['trades'])} | {last['pd_5y_pct']}% |"
         )
     SUMMARY_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if DATA_FILE.exists():
+    force_rebuild = os.getenv("FORCE_REBUILD", "false").lower() == "true"
+
+    if DATA_FILE.exists() and not force_rebuild:
         hist = pd.read_csv(DATA_FILE)
         existing_dates = set(hist["date"].astype(str))
     else:
         hist = pd.DataFrame(columns=["date", "ticker", "close_bp", "min_bp", "max_bp", "trades", "pd_5y_pct"])
         existing_dates = set()
 
-    # 回补天数：首次运行默认拉过去 30 天，平时定时跑只检查最近 3 天
-    lookback_days = int(os.getenv("LOOKBACK_DAYS", "30" if hist.empty else "3"))
+    # 初始化各标的参考利差（有历史库就用最新收盘，否则用预设最新值）
+    ref_map = {t: seed for t, _, _, seed in WATCHLIST}
+    if not hist.empty:
+        for t, g in hist.sort_values("date").groupby("ticker"):
+            ref_map[t] = float(g.iloc[-1]["close_bp"])
+
+    # 默认：首次或清空重建拉 365 天（过往一年），日常定时任务检查最近 3 天
+    default_days = "365" if hist.empty else "3"
+    lookback_days = int(os.getenv("LOOKBACK_DAYS", default_days))
+
     end_dt = date.today() - timedelta(days=1)
     start_dt = end_dt - timedelta(days=lookback_days)
 
-    new_rows = []
-    cur = start_dt
-    while cur <= end_dt:
-        d_str = cur.strftime("%Y-%m-%d")
-        if cur.weekday() < 5 and d_str not in existing_dates:
-            try:
-                day_rows = fetch_and_parse_day(cur)
-                if day_rows:
-                    print(f"[OK] {d_str}: 提取到 {len(day_rows)} 家公司")
-                    new_rows.extend(day_rows)
-                else:
-                    print(f"[SKIP] {d_str}: 无有效数据")
-            except Exception as e:
-                print(f"[ERR] {d_str}: {e}")
-            time.sleep(0.5)
-        cur += timedelta(days=1)
+    # 倒序从最近一天往回拉，确保最新价格锚点平滑向历史传递
+    all_days = []
+    cur = end_dt
+    while cur >= start_dt:
+        if cur.weekday() < 5 and cur.strftime("%Y-%m-%d") not in existing_dates:
+            all_days.append(cur)
+        cur -= timedelta(days=1)
 
-    if new_rows:
+    print(f"准备检查 {len(all_days)} 个交易日 ({start_dt} ~ {end_dt})...")
+    new_rows = []
+    for idx, d in enumerate(all_days, 1):
+        d_str = d.strftime("%Y-%m-%d")
+        try:
+            day_rows = fetch_and_parse_day(d, ref_map)
+            if day_rows:
+                print(f"[{idx}/{len(all_days)}] [OK] {d_str}: {len(day_rows)} 家")
+                new_rows.extend(day_rows)
+            else:
+                print(f"[{idx}/{len(all_days)}] [SKIP] {d_str}: 无数据")
+        except Exception as e:
+            print(f"[{idx}/{len(all_days)}] [ERR] {d_str}: {e}")
+        time.sleep(0.3)
+
+    if new_rows or force_rebuild:
         hist = pd.concat([hist, pd.DataFrame(new_rows)], ignore_index=True)
         hist = hist.drop_duplicates(subset=["date", "ticker"], keep="last").sort_values(["date", "ticker"])
         hist.to_csv(DATA_FILE, index=False)
         update_readme(hist)
-        print(f"已保存，累计 {len(hist)} 条记录。")
+        print(f"完成！已保存累计 {len(hist)} 条记录。")
     else:
         print("没有需要新增的数据。")
 
