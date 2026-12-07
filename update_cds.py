@@ -8,9 +8,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
+import yfinance as yf
 from scipy.optimize import brentq
 
-# 监控标的：(代码, 名称匹配正则, 默认固定票息, 当前参考利差bp用于校准方向)
+# 监控标的：(代码, 名称匹配正则, 默认固定票息, 当前参考利差bp)
 WATCHLIST = [
     ("ORCL",  "ORACLE",                   0.01, 394.0),
     ("CRWV",  "COREWEAVE",                0.05, 1264.0),
@@ -21,10 +22,14 @@ WATCHLIST = [
     ("AMZN",  "AMAZON",                   0.01, 91.5),
     ("META",  "META PLATFORMS",           0.01, 117.0),
     ("AVGO",  "BROADCOM",                 0.01, 180.6),
-    ("BRK.B", "BERKSHIRE",                0.01, 14.0),
-    ("AMD",   "ADVANCED MICRO",           0.01, 145.0),
+    ("BRK.B", "BERKSHIRE",                0.01, 18.0),
+    ("AMD",   "ADVANCED MICRO",           0.01, 144.0),
     ("SPCX",  "SPACE EXPLORATION|SPACEX", 0.01, 280.0),
 ]
+
+# Yahoo Finance 代码映射（SPCX 未上市跳过，BRK.B 映射为 BRK-B）
+YF_TICKER_MAP = {t: ("BRK-B" if t == "BRK.B" else t) for t, *_ in WATCHLIST if t != "SPCX"}
+REV_YF_MAP = {v: k for k, v in YF_TICKER_MAP.items()}
 
 BASE_URL = "https://pddata.dtcc.com/ppd/api/report/cumulative/sec/SEC_CUMULATIVE_CREDITS_{dt}.zip"
 HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; CDSMonitor/1.0)"}
@@ -33,7 +38,6 @@ SUMMARY_FILE = Path("README.md")
 
 
 def get_5y_imm_maturity(d: date) -> date:
-    """按 ISDA 半年滚息规则 (3/20, 9/20) 动态计算当日对应的 5Y 主力合约到期日"""
     if d < date(d.year, 3, 20):
         return date(d.year + 4, 12, 20)
     elif d < date(d.year, 9, 20):
@@ -43,7 +47,6 @@ def get_5y_imm_maturity(d: date) -> date:
 
 
 def get_prev_imm(d: date) -> date:
-    """获取交易日之前的最近一个 IMM 付息日"""
     candidates = []
     for y in [d.year - 1, d.year]:
         for m in [3, 6, 9, 12]:
@@ -91,7 +94,6 @@ def cds_dirty_upfront(spread, coupon, trade_date: date, mat_date: date, r=0.044,
 
 
 def solve_spread_bp(target_uf: float, coupon: float, trade_date: date, mat_date: date) -> float | None:
-    """安全反算等效利差 (bp)，无解时返回 None"""
     lo, hi = 1e-5, 0.90
     f_lo = cds_dirty_upfront(lo, coupon, trade_date, mat_date) - target_uf
     f_hi = cds_dirty_upfront(hi, coupon, trade_date, mat_date) - target_uf
@@ -134,7 +136,6 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
         if sub.empty:
             continue
 
-        # 优先用当天直接报 Spread 的中位数作为锚点，其次用相邻交易日价格
         ref_bp = ref_map.get(ticker, seed_bp)
         direct_sps = sub["Spread-Leg 1"].dropna().astype(float)
         if not direct_sps.empty:
@@ -158,7 +159,6 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
                     if cpn > 0.5:
                         cpn /= 100.0
 
-                    # 同时试算正/负前期费用两个解，自动选择最贴近锚点的合理解（兼容 100bp/500bp 混报与跨线场景）
                     cands = []
                     for sgn in (+1, -1):
                         val = solve_spread_bp(sgn * uf_pct, cpn, target_date, mat_date)
@@ -176,7 +176,6 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
         trades.sort(key=lambda x: x[0])
         vals = [x[1] for x in trades]
 
-        # 异常值过滤：剔除偏离当日中位数超过 25% 的孤立错单
         if len(vals) >= 3:
             med = float(np.median(vals))
             filtered = [x for x in trades if abs(x[1] - med) / max(med, 1.0) <= 0.25]
@@ -189,8 +188,6 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
         clean_vals = [x[1] for x in trades]
         close_bp = round(clean_vals[-1], 1)
         pd_5y = round((1 - np.exp(-5 * (close_bp / 10000.0) / 0.6)) * 100, 1)
-
-        # 更新锚点供相邻交易日使用
         ref_map[ticker] = close_bp
 
         results.append({
@@ -205,31 +202,82 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
     return results
 
 
+def attach_stock_prices(hist: pd.DataFrame) -> pd.DataFrame:
+    """拉取历史区间内所有上市标的的每日收盘价，并按日期对齐写入 stock_close 列"""
+    if hist.empty:
+        return hist
+    try:
+        min_dt = pd.to_datetime(hist["date"]).min().date() - timedelta(days=7)
+        max_dt = pd.to_datetime(hist["date"]).max().date() + timedelta(days=2)
+        yf_list = list(YF_TICKER_MAP.values())
+        raw = yf.download(yf_list, start=min_dt.isoformat(), end=max_dt.isoformat(), auto_adjust=True, progress=False)
+        if raw.empty:
+            return hist
+
+        close_df = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]]
+        # 补齐日历日（用前一个交易日收盘价填充，防止非美股交易日的欧洲时段 CDS 漏匹配股价）
+        full_idx = pd.date_range(min_dt, max_dt, freq="D")
+        close_df = close_df.reindex(full_idx).ffill()
+        close_df.index = close_df.index.strftime("%Y-%m-%d")
+
+        melted = (
+            close_df.reset_index()
+            .rename(columns={"index": "date"})
+            .melt(id_vars="date", var_name="yf_ticker", value_name="stock_close")
+        )
+        melted["ticker"] = melted["yf_ticker"].map(REV_YF_MAP)
+        melted["stock_close"] = melted["stock_close"].round(2)
+        melted = melted.dropna(subset=["ticker", "stock_close"])[["date", "ticker", "stock_close"]]
+
+        if "stock_close" in hist.columns:
+            hist = hist.drop(columns=["stock_close"])
+        hist = hist.merge(melted, on=["date", "ticker"], how="left")
+        print(f"股价对齐完成，共匹配 {hist['stock_close'].notna().sum()}/{len(hist)} 行。")
+    except Exception as e:
+        print(f"[WARN] 股价拉取失败（不影响 CDS 保存）: {e}")
+    return hist
+
+
 def update_readme(hist: pd.DataFrame):
-    """把各标的最近一个成交日的汇总表直接写进 README.md"""
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
     d_min = hist["date"].min() if not hist.empty else "-"
     d_max = hist["date"].max() if not hist.empty else "-"
     lines = [
-        "# 美股单名 5Y CDS 自动监控",
+        "# 美股单名 5Y CDS & 股债背离自动监控",
         f"\n最后更新（UTC）：`{now_utc}` | 历史覆盖：`{d_min}` 至 `{d_max}`\n",
-        "| 标的 | 最近成交日 | 收盘 (bp) | 较上次变动 | 区间最低 – 最高 | 成交笔数 | 5年隐含违约 |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| 标的 | 最近成交日 | CDS 收盘 (bp) | 较上次 | 1年分位 | 同期股价 ($) | 近1月股价 | 股债信号 |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for ticker, *_ in WATCHLIST:
         sub = hist[hist["ticker"] == ticker].sort_values("date")
         if sub.empty:
-            lines.append(f"| **{ticker}** | - | - | - | - | 0 | - |")
+            lines.append(f"| **{ticker}** | - | - | - | - | - | - | - |")
             continue
         last = sub.iloc[-1]
-        if len(sub) >= 2:
-            diff = round(last["close_bp"] - sub.iloc[-2]["close_bp"], 1)
-            diff_str = f"{diff:+.1f}bp"
+        pct_rank = int(round((sub["close_bp"] <= last["close_bp"]).mean() * 100))
+        diff_str = f"{last['close_bp'] - sub.iloc[-2]['close_bp']:+.1f}bp" if len(sub) >= 2 else "-"
+
+        px = last.get("stock_close", np.nan)
+        if pd.notna(px):
+            px_str = f"{px:.2f}"
+            d_1m = (pd.to_datetime(last["date"]) - pd.Timedelta(days=30)).strftime("%Y-%m-%d")
+            sub_1m = sub[(sub["date"] <= d_1m) & sub["stock_close"].notna()]
+            if not sub_1m.empty:
+                chg_1m = (px - sub_1m.iloc[-1]["stock_close"]) / sub_1m.iloc[-1]["stock_close"] * 100
+                chg_str = f"{chg_1m:+.1f}%"
+                if pct_rank >= 85 and chg_1m >= -5.0:
+                    sig = "🔴 股债背离"
+                elif pct_rank >= 85 and chg_1m < -5.0:
+                    sig = "🟡 股债共振"
+                else:
+                    sig = "🟢 正常"
+            else:
+                chg_str, sig = "-", "-"
         else:
-            diff_str = "-"
-        rng_str = f"{sub['close_bp'].min():.1f} – {sub['close_bp'].max():.1f}"
+            px_str, chg_str, sig = "-", "-", "未上市" if ticker == "SPCX" else "-"
+
         lines.append(
-            f"| **{ticker}** | {last['date']} | **{last['close_bp']}** | {diff_str} | {rng_str} | {int(last['trades'])} | {last['pd_5y_pct']}% |"
+            f"| **{ticker}** | {last['date']} | **{last['close_bp']}** | {diff_str} | {pct_rank}% | {px_str} | {chg_str} | {sig} |"
         )
     SUMMARY_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -242,23 +290,20 @@ def main():
         hist = pd.read_csv(DATA_FILE)
         existing_dates = set(hist["date"].astype(str))
     else:
-        hist = pd.DataFrame(columns=["date", "ticker", "close_bp", "min_bp", "max_bp", "trades", "pd_5y_pct"])
+        hist = pd.DataFrame(columns=["date", "ticker", "close_bp", "min_bp", "max_bp", "trades", "pd_5y_pct", "stock_close"])
         existing_dates = set()
 
-    # 初始化各标的参考利差（有历史库就用最新收盘，否则用预设最新值）
     ref_map = {t: seed for t, _, _, seed in WATCHLIST}
     if not hist.empty:
         for t, g in hist.sort_values("date").groupby("ticker"):
             ref_map[t] = float(g.iloc[-1]["close_bp"])
 
-    # 默认：首次或清空重建拉 365 天（过往一年），日常定时任务检查最近 3 天
     default_days = "365" if hist.empty else "3"
     lookback_days = int(os.getenv("LOOKBACK_DAYS", default_days))
 
     end_dt = date.today() - timedelta(days=1)
     start_dt = end_dt - timedelta(days=lookback_days)
 
-    # 倒序从最近一天往回拉，确保最新价格锚点平滑向历史传递
     all_days = []
     cur = end_dt
     while cur >= start_dt:
@@ -281,9 +326,12 @@ def main():
             print(f"[{idx}/{len(all_days)}] [ERR] {d_str}: {e}")
         time.sleep(0.3)
 
-    if new_rows or force_rebuild:
-        hist = pd.concat([hist, pd.DataFrame(new_rows)], ignore_index=True)
+    need_price_backfill = "stock_close" not in hist.columns or hist["stock_close"].isna().all()
+    if new_rows or force_rebuild or need_price_backfill:
+        if new_rows:
+            hist = pd.concat([hist, pd.DataFrame(new_rows)], ignore_index=True)
         hist = hist.drop_duplicates(subset=["date", "ticker"], keep="last").sort_values(["date", "ticker"])
+        hist = attach_stock_prices(hist)
         hist.to_csv(DATA_FILE, index=False)
         update_readme(hist)
         print(f"完成！已保存累计 {len(hist)} 条记录。")
