@@ -243,9 +243,9 @@ def update_readme(hist: pd.DataFrame):
     d_min = hist["date"].min() if not hist.empty else "-"
     d_max = hist["date"].max() if not hist.empty else "-"
     lines = [
-        "# 美股单名 5Y CDS & 股债背离自动监控",
-        f"\n最后更新（UTC）：`{now_utc}` | 历史覆盖：`{d_min}` 至 `{d_max}`\n",
-        "| 标的 | 最近成交日 | CDS 收盘 (bp) | 较上次 | 1年分位 | 同期股价 ($) | 近1月股价 | 股债信号 |",
+        "# US Single-Name 5Y CDS & Credit-Equity Divergence Monitor",
+        f"\nLast Updated (UTC): `{now_utc}` | History Coverage: `{d_min}` to `{d_max}`\n",
+        "| Ticker | Last Trade Date | CDS Close (bp) | Chg vs Prev | 1Y Percentile | Stock Price ($) | 1M Stock Chg | Signal |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for ticker, *_ in WATCHLIST:
@@ -266,15 +266,15 @@ def update_readme(hist: pd.DataFrame):
                 chg_1m = (px - sub_1m.iloc[-1]["stock_close"]) / sub_1m.iloc[-1]["stock_close"] * 100
                 chg_str = f"{chg_1m:+.1f}%"
                 if pct_rank >= 85 and chg_1m >= -5.0:
-                    sig = "🔴 股债背离"
+                    sig = "🔴 Divergence"
                 elif pct_rank >= 85 and chg_1m < -5.0:
-                    sig = "🟡 股债共振"
+                    sig = "🟡 Co-Movement"
                 else:
-                    sig = "🟢 正常"
+                    sig = "🟢 Normal"
             else:
                 chg_str, sig = "-", "-"
         else:
-            px_str, chg_str, sig = "-", "-", "未上市" if ticker == "SPCX" else "-"
+            px_str, chg_str, sig = "-", "-", "Private" if ticker == "SPCX" else "-"
 
         lines.append(
             f"| **{ticker}** | {last['date']} | **{last['close_bp']}** | {diff_str} | {pct_rank}% | {px_str} | {chg_str} | {sig} |"
