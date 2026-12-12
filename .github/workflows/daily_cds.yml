@@ -3,12 +3,12 @@ name: Daily CDS Update
 on:
   schedule:
     - cron: "0 1 * * 2-6"   # 每周二至周六 UTC 01:00（北京时间上午 9:00）自动更新
-  workflow_dispatch:        # 手动触发（支持回补一年与清空重建）
+  workflow_dispatch:        # 手动触发（支持自定义回补天数与清空重建）
     inputs:
       lookback_days:
-        description: "回补天数（一年填 365）"
+        description: "回补天数（留空则自动：日常 5 天，勾选重建时 365 天）"
         required: false
-        default: "365"
+        default: ""
       force_rebuild:
         description: "清空旧数据并重新全量拉取（修复历史数据时勾选）"
         type: boolean
@@ -34,8 +34,8 @@ jobs:
 
       - name: Fetch and parse DTCC CDS
         env:
-          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '365' }}
-          FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days || (inputs.force_rebuild && '365') || '5' }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
         run: python update_cds.py
 
       - name: Commit updated data
