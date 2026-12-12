@@ -34,7 +34,7 @@ jobs:
 
       - name: Fetch and parse DTCC CDS
         env:
-          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '3' }}
+          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '365' }}
           FORCE_REBUILD: ${{ github.event.inputs.force_rebuild || 'false' }}
         run: python update_cds.py
 
