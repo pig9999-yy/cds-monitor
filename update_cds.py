@@ -11,20 +11,21 @@ import requests
 import yfinance as yf
 from scipy.optimize import brentq
 
-# 监控标的：(代码, 名称匹配正则, 默认固定票息, 当前参考利差bp)
+# 监控标的：(代码, 名称/ISIN/RED/UPI 匹配正则, 默认固定票息, 当前参考利差bp, 符号先验)
+# 符号先验: "+" = 利差显著高于票息(买方付前端); "-" = 利差显著低于票息(卖方付前端); "auto" = 在票息中轴附近波动
 WATCHLIST = [
-    ("ORCL",  "ORACLE",                   0.01, 394.0),
-    ("CRWV",  "COREWEAVE",                0.05, 1264.0),
-    ("AAPL",  "APPLE",                    0.01, 42.0),
-    ("MSFT",  "MICROSOFT",                0.01, 48.0),
-    ("NVDA",  "NVIDIA",                   0.01, 137.0),
-    ("GOOGL", "ALPHABET|GOOGLE",          0.01, 92.5),
-    ("AMZN",  "AMAZON",                   0.01, 91.5),
-    ("META",  "META PLATFORMS",           0.01, 117.0),
-    ("AVGO",  "BROADCOM",                 0.01, 180.6),
-    ("BRK.B", "BERKSHIRE",                0.01, 18.0),
-    ("AMD",   "ADVANCED MICRO",           0.01, 144.0),
-    ("SPCX",  "SPACE EXPLORATION|SPACEX", 0.01, 280.0),
+    ("ORCL",  r"ORACLE|6EC42L|US68389XBN49",                        0.01, 394.0,  "+"),
+    ("CRWV",  r"COREWEAVE|US21873SAC26|QZ9FPF3STZ7Q|QZ88G512R79S",  0.05, 1264.0, "+"),
+    ("AAPL",  r"APPLE",                                             0.01, 42.0,   "-"),
+    ("MSFT",  r"MICROSOFT|5EDDA9|US594918BC73",                     0.01, 48.0,   "-"),
+    ("NVDA",  r"NVIDIA|6D76CM|US67066GAN43",                        0.01, 137.0,  "auto"),
+    ("GOOGL", r"ALPHABET|GOOGLE|0C27GT",                            0.01, 92.5,   "auto"),
+    ("AMZN",  r"AMAZON|0C5448|US023135BY17",                        0.01, 91.5,   "auto"),
+    ("META",  r"META PLATFORMS|UZEAAG",                             0.01, 117.0,  "auto"),
+    ("AVGO",  r"BROADCOM|1C248K|US11135FCL31",                      0.01, 180.6,  "+"),
+    ("BRK.B", r"BERKSHIRE",                                         0.01, 18.0,   "-"),
+    ("AMD",   r"ADVANCED MICRO|US007903BD80",                       0.01, 144.0,  "auto"),
+    ("SPCX",  r"SPACE EXPLORATION|SPACEX|8CA76V|US84615QAC78",      0.01, 280.0,  "+"),
 ]
 
 # Yahoo Finance 代码映射（SPCX 未上市跳过，BRK.B 映射为 BRK-B）
@@ -105,6 +106,17 @@ def solve_spread_bp(target_uf: float, coupon: float, trade_date: date, mat_date:
         return None
 
 
+def normalize_coupon(raw_cpn, default_cpn: float) -> float:
+    if pd.isna(raw_cpn):
+        return default_cpn
+    cpn = float(raw_cpn)
+    if cpn >= 10.0:
+        cpn /= 10000.0
+    elif cpn > 0.5:
+        cpn /= 100.0
+    return cpn if 0.001 <= cpn <= 0.15 else default_cpn
+
+
 def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[dict]:
     url = BASE_URL.format(dt=target_date.strftime("%Y_%m_%d"))
     resp = requests.get(url, headers=HEADERS, timeout=30)
@@ -122,12 +134,20 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
     date_str = target_date.strftime("%Y-%m-%d")
     mat_date = get_5y_imm_maturity(target_date)
     mat_str = mat_date.strftime("%Y-%m-%d")
-    text = (df["Underlying Asset Name"].fillna("") + " | " + df["UPI Underlier Name"].fillna("")).str.upper()
+
+    text = (
+        df["Underlying Asset Name"].fillna("") + " | "
+        + df["UPI Underlier Name"].fillna("") + " | "
+        + df["Underlier ID-Leg 1"].fillna("") + " | "
+        + df["Unique Product Identifier"].fillna("")
+    ).str.upper()
+    is_sn_cds = df["UPI FISN"].fillna("").str.contains("CDS Corp SN", case=False)
 
     results = []
-    for ticker, kw, default_cpn, seed_bp in WATCHLIST:
+    for ticker, kw, default_cpn, seed_bp, sign_hint in WATCHLIST:
         sub = df[
-            text.str.contains(kw, regex=True)
+            is_sn_cds
+            & text.str.contains(kw, regex=True)
             & (df["Action type"] == "NEWT")
             & (df["Event type"] == "TRAD")
             & (df["Expiration Date"] == mat_str)
@@ -137,41 +157,72 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
             continue
 
         ref_bp = ref_map.get(ticker, seed_bp)
-        direct_sps = sub["Spread-Leg 1"].dropna().astype(float)
+
+        # 用合理区间内的直接报利差校准当日参考点，屏蔽错报脏值
+        direct_sps = pd.to_numeric(sub["Spread-Leg 1"], errors="coerce").dropna()
         if not direct_sps.empty:
             norm_sps = [v * 10000.0 if v < 1 else v for v in direct_sps]
-            ref_bp = float(np.median(norm_sps))
+            valid_sps = [v for v in norm_sps if 5.0 <= v <= 5000.0]
+            if valid_sps:
+                med_sp = float(np.median(valid_sps))
+                if 0.3 * ref_bp <= med_sp <= 3.0 * ref_bp:
+                    ref_bp = med_sp
 
+        signs = (+1,) if sign_hint == "+" else ((-1,) if sign_hint == "-" else (+1, -1))
+        # 每条记录: (timestamp, spread_bp, is_capped, notional)
         trades = []
         for _, row in sub.iterrows():
-            sp = row["Spread-Leg 1"]
-            if pd.notna(sp):
-                sp_val = float(sp)
-                bp = sp_val * 10000.0 if sp_val < 1 else sp_val
-                trades.append((str(row["Execution Timestamp"]), bp))
-            elif pd.notna(row["Other payment amount"]) and pd.notna(row["Notional amount-Leg 1"]):
-                try:
-                    notional = float(str(row["Notional amount-Leg 1"]).replace(",", "").rstrip("+"))
-                    if notional <= 0:
-                        continue
-                    uf_pct = abs(float(row["Other payment amount"]) / notional)
-                    cpn = float(row["Fixed rate-Leg 1"]) if pd.notna(row["Fixed rate-Leg 1"]) else default_cpn
-                    if cpn > 0.5:
-                        cpn /= 100.0
+            sp = pd.to_numeric(row["Spread-Leg 1"], errors="coerce")
+            notional_raw = row.get("Notional amount-Leg 1")
+            notional_str = str(notional_raw).strip() if pd.notna(notional_raw) else ""
+            is_capped = notional_str.endswith("+")
+            try:
+                notional = float(notional_str.replace(",", "").rstrip("+")) if notional_str else 0.0
+            except ValueError:
+                notional = 0.0
 
-                    cands = []
-                    for sgn in (+1, -1):
-                        val = solve_spread_bp(sgn * uf_pct, cpn, target_date, mat_date)
-                        if val is not None:
-                            cands.append(val)
-                    if cands:
-                        bp = min(cands, key=lambda x: abs(x - ref_bp))
-                        trades.append((str(row["Execution Timestamp"]), bp))
+            if pd.notna(sp):
+                bp = float(sp) * 10000.0 if float(sp) < 1 else float(sp)
+                if 5.0 <= bp <= 5000.0 and 0.3 * ref_bp <= bp <= 3.0 * ref_bp:
+                    trades.append((str(row["Execution Timestamp"]), bp, False, notional))
+            elif pd.notna(row["Other payment amount"]) and notional > 0:
+                pay_type = row.get("Other payment type")
+                if pd.notna(pay_type) and str(pay_type).strip().upper() != "UFRO":
+                    continue
+                try:
+                    uf_pct = abs(float(row["Other payment amount"]) / notional)
+                    cpn = normalize_coupon(row["Fixed rate-Leg 1"], default_cpn)
+
+                    # 若实盘票息与预期不符，放开双符号求解以免漏解
+                    row_signs = signs if abs(cpn - default_cpn) < 1e-4 else (+1, -1)
+                    cands = [
+                        v for sgn in row_signs
+                        if (v := solve_spread_bp(sgn * uf_pct, cpn, target_date, mat_date)) is not None
+                    ]
+                    if not cands:
+                        continue
+
+                    bp = min(cands, key=lambda x: abs(x - ref_bp))
+                    # 封顶大单(5,000,000+)实际名义本金可能远大于 500 万，导致 uf_pct 虚高畸变
+                    if is_capped and abs(bp - ref_bp) > max(ref_bp * 0.45, 40.0):
+                        continue
+                    trades.append((str(row["Execution Timestamp"]), bp, is_capped, notional))
                 except Exception:
                     continue
 
         if not trades:
             continue
+
+        # 当日若有 >=$100 万未封顶机构单，用其中位数校验并剔除畸变的封顶单
+        inst_uncapped = [x[1] for x in trades if (not x[2]) and x[3] >= 1_000_000]
+        if inst_uncapped:
+            u_med = float(np.median(inst_uncapped))
+            filtered_cap = [
+                x for x in trades
+                if (not x[2]) or abs(x[1] - u_med) / max(u_med, 1.0) <= 0.20
+            ]
+            if filtered_cap:
+                trades = filtered_cap
 
         trades.sort(key=lambda x: x[0])
         vals = [x[1] for x in trades]
@@ -188,7 +239,15 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
         clean_vals = [x[1] for x in trades]
         close_bp = round(clean_vals[-1], 1)
         pd_5y = round((1 - np.exp(-5 * (close_bp / 10000.0) / 0.6)) * 100, 1)
-        ref_map[ticker] = close_bp
+
+        # 防污染更新 ref_map：限制单日跳变幅度并遵守 sign_hint 边界
+        if 0.5 * ref_bp <= close_bp <= 2.0 * ref_bp:
+            if sign_hint == "+" and close_bp > default_cpn * 10000.0:
+                ref_map[ticker] = close_bp
+            elif sign_hint == "-" and close_bp < default_cpn * 10000.0:
+                ref_map[ticker] = close_bp
+            elif sign_hint == "auto":
+                ref_map[ticker] = close_bp
 
         results.append({
             "date": date_str,
@@ -202,40 +261,98 @@ def fetch_and_parse_day(target_date: date, ref_map: dict[str, float]) -> list[di
     return results
 
 
+def _normalize_close_series(s: pd.Series) -> pd.Series:
+    s = pd.to_numeric(s, errors="coerce").dropna()
+    if s.empty:
+        return s
+    idx = pd.to_datetime(s.index)
+    if idx.tz is not None:
+        idx = idx.tz_localize(None)
+    s.index = idx.normalize()
+    return s[~s.index.duplicated(keep="last")]
+
+
 def attach_stock_prices(hist: pd.DataFrame) -> pd.DataFrame:
-    """拉取历史区间内所有上市标的的每日收盘价，并按日期对齐写入 stock_close 列"""
+    """拉取历史区间内所有上市标的的每日收盘价，对批量接口漏抓的标的自动单只重试补拉"""
     if hist.empty:
         return hist
+
+    min_dt = pd.to_datetime(hist["date"]).min().date() - timedelta(days=7)
+    max_dt = pd.to_datetime(hist["date"]).max().date() + timedelta(days=2)
+    full_idx = pd.date_range(min_dt, max_dt, freq="D")
+    yf_list = list(YF_TICKER_MAP.values())
+    series_map: dict[str, pd.Series] = {}
+
+    # 1. 优先批量拉取
     try:
-        min_dt = pd.to_datetime(hist["date"]).min().date() - timedelta(days=7)
-        max_dt = pd.to_datetime(hist["date"]).max().date() + timedelta(days=2)
-        yf_list = list(YF_TICKER_MAP.values())
-        raw = yf.download(yf_list, start=min_dt.isoformat(), end=max_dt.isoformat(), auto_adjust=True, progress=False)
-        if raw.empty:
-            return hist
-
-        close_df = raw["Close"] if isinstance(raw.columns, pd.MultiIndex) else raw[["Close"]]
-        # 补齐日历日（用前一个交易日收盘价填充，防止非美股交易日的欧洲时段 CDS 漏匹配股价）
-        full_idx = pd.date_range(min_dt, max_dt, freq="D")
-        close_df = close_df.reindex(full_idx).ffill()
-        close_df.index = close_df.index.strftime("%Y-%m-%d")
-
-        melted = (
-            close_df.reset_index()
-            .rename(columns={"index": "date"})
-            .melt(id_vars="date", var_name="yf_ticker", value_name="stock_close")
+        raw = yf.download(
+            yf_list,
+            start=min_dt.isoformat(),
+            end=max_dt.isoformat(),
+            auto_adjust=True,
+            progress=False,
+            threads=True,
         )
-        melted["ticker"] = melted["yf_ticker"].map(REV_YF_MAP)
-        melted["stock_close"] = melted["stock_close"].round(2)
-        melted = melted.dropna(subset=["ticker", "stock_close"])[["date", "ticker", "stock_close"]]
-
-        if "stock_close" in hist.columns:
-            hist = hist.drop(columns=["stock_close"])
-        hist = hist.merge(melted, on=["date", "ticker"], how="left")
-        print(f"股价对齐完成，共匹配 {hist['stock_close'].notna().sum()}/{len(hist)} 行。")
+        if not raw.empty:
+            if isinstance(raw.columns, pd.MultiIndex):
+                close_raw = raw["Close"]
+            else:
+                close_raw = raw[["Close"]].rename(columns={"Close": yf_list[0]})
+            for sym in yf_list:
+                if sym in close_raw.columns:
+                    s = _normalize_close_series(close_raw[sym])
+                    if not s.empty:
+                        series_map[sym] = s
     except Exception as e:
-        print(f"[WARN] 股价拉取失败（不影响 CDS 保存）: {e}")
-    return hist
+        print(f"[WARN] 批量股价拉取异常，将转入单只重试: {e}")
+
+    # 2. 对批量缺失或全 NaN 的标的（例如偶发超时的 MSFT）逐只重试补拉
+    missing_syms = [sym for sym in yf_list if sym not in series_map]
+    for sym in missing_syms:
+        for attempt in range(1, 4):
+            try:
+                sub = yf.Ticker(sym).history(
+                    start=min_dt.isoformat(),
+                    end=max_dt.isoformat(),
+                    auto_adjust=True,
+                )
+                if not sub.empty and "Close" in sub.columns:
+                    s = _normalize_close_series(sub["Close"])
+                    if not s.empty:
+                        series_map[sym] = s
+                        print(f"[INFO] 补拉股价成功: {sym} (第 {attempt} 次尝试)")
+                        break
+            except Exception as e:
+                print(f"[WARN] 补拉 {sym} 失败 ({attempt}/3): {e}")
+            time.sleep(1.0 * attempt)
+
+    if not series_map:
+        print("[WARN] 本次未能拉取到任何股价，保留原数据。")
+        return hist
+
+    close_df = pd.DataFrame(series_map).reindex(full_idx).ffill()
+    close_df.index = close_df.index.strftime("%Y-%m-%d")
+
+    melted = (
+        close_df.reset_index()
+        .rename(columns={"index": "date"})
+        .melt(id_vars="date", var_name="yf_ticker", value_name="stock_close_new")
+    )
+    melted["ticker"] = melted["yf_ticker"].map(REV_YF_MAP)
+    melted["stock_close_new"] = melted["stock_close_new"].round(2)
+    melted = melted.dropna(subset=["ticker", "stock_close_new"])[["date", "ticker", "stock_close_new"]]
+
+    old_col = hist["stock_close"] if "stock_close" in hist.columns else pd.Series(np.nan, index=hist.index)
+    merged = hist.drop(columns=["stock_close"], errors="ignore").merge(melted, on=["date", "ticker"], how="left")
+    # 优先使用新拉取的价格，若单只仍短暂失败则回退保留历史已有价格
+    merged["stock_close"] = merged["stock_close_new"].combine_first(old_col)
+    merged = merged.drop(columns=["stock_close_new"])
+
+    still_missing = [REV_YF_MAP[s] for s in yf_list if s not in series_map]
+    if still_missing:
+        print(f"[WARN] 以下标的本次仍未取到股价: {', '.join(still_missing)}")
+    print(f"股价对齐完成，共匹配 {merged['stock_close'].notna().sum()}/{len(merged)} 行。")
+    return merged
 
 
 def update_readme(hist: pd.DataFrame):
@@ -293,8 +410,9 @@ def main():
         hist = pd.DataFrame(columns=["date", "ticker", "close_bp", "min_bp", "max_bp", "trades", "pd_5y_pct", "stock_close"])
         existing_dates = set()
 
-    ref_map = {t: seed for t, _, _, seed in WATCHLIST}
-    if not hist.empty:
+    ref_map = {t: seed for t, _, _, seed, _ in WATCHLIST}
+    is_incremental = not hist.empty
+    if is_incremental:
         for t, g in hist.sort_values("date").groupby("ticker"):
             ref_map[t] = float(g.iloc[-1]["close_bp"])
 
@@ -311,6 +429,10 @@ def main():
             all_days.append(cur)
         cur -= timedelta(days=1)
 
+    # 全量重建从最新 seed_bp 倒序回溯；日常增量从已有最新历史正序推进
+    if is_incremental:
+        all_days.sort()
+
     print(f"准备检查 {len(all_days)} 个交易日 ({start_dt} ~ {end_dt})...")
     new_rows = []
     for idx, d in enumerate(all_days, 1):
@@ -326,8 +448,12 @@ def main():
             print(f"[{idx}/{len(all_days)}] [ERR] {d_str}: {e}")
         time.sleep(0.3)
 
-    need_price_backfill = "stock_close" not in hist.columns or hist["stock_close"].isna().all()
-    if new_rows or force_rebuild or need_price_backfill:
+    listed_tickers = set(YF_TICKER_MAP.keys())
+    has_missing_price = (
+        "stock_close" not in hist.columns
+        or hist.loc[hist["ticker"].isin(listed_tickers), "stock_close"].isna().any()
+    )
+    if new_rows or force_rebuild or has_missing_price:
         if new_rows:
             hist = pd.concat([hist, pd.DataFrame(new_rows)], ignore_index=True)
         hist = hist.drop_duplicates(subset=["date", "ticker"], keep="last").sort_values(["date", "ticker"])
