@@ -1,6 +1,6 @@
 # US Single-Name 5Y CDS & Credit-Equity Divergence Monitor
 
-Last Updated (UTC): `2027-01-01 07:45` | History Coverage: `2025-12-11` to `2026-12-31` | 5Y RF Rate (`^FVX`): `5.03%`
+Last Updated (UTC): `2027-01-02 07:20` | History Coverage: `2025-12-11` to `2026-12-31` | 5Y RF Rate (`^FVX`): `5.03%`
 
 > **Metric Note:** Percentiles and signals use smoothed **`med_bp`** (notional-weighted spread of uncapped institutional trades when available, else clean median). `close_bp` (last clean trade) is retained in `data/cds_history.csv` and shown for reference. Rolling 1Y percentile covers the trailing 365 calendar days and requires ≥20 observations before triggering alerts. `🔴 Divergence` requires `1Y Pct ≥ 85%`, `1M CDS Chg ≥ +15bp` or `≥ +10%`, and `1M Stock Chg ≥ -5.0%`.
 
